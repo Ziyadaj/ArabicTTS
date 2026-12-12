@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 
@@ -69,6 +70,12 @@ def main() -> None:
     type=float,
     help="Optional total-hour budget; randomly subsamples to fit.",
 )
+@click.option(
+    "--speaker-key",
+    default="Speaker",
+    show_default=True,
+    help="Comma-separated CSV columns that identify one speaker (e.g. ShowName,Speaker).",
+)
 def prepare_sada(
     csv_path: Path,
     audio_dir: Path,
@@ -79,6 +86,7 @@ def prepare_sada(
     min_utterances: int,
     max_utterances: int,
     max_hours: float | None,
+    speaker_key: str,
 ) -> None:
     """Segment SADA audio and emit LJSpeech-style metadata."""
     from arabic_tts.data.sada import prepare_split
@@ -97,11 +105,151 @@ def prepare_sada(
         min_utterances_per_speaker=min_utterances,
         max_utterances_per_speaker=cap,
         max_hours=max_hours,
+        speaker_key_columns=_columns(speaker_key),
     )
     click.echo(f"Wrote {meta}")
     ref = out_dir / "reference.txt"
     if ref.is_file():
         click.echo(f"Reference clip: {out_dir / ref.read_text().strip()}")
+
+
+def _columns(value: str) -> tuple[str, ...]:
+    cols = tuple(c.strip() for c in value.split(",") if c.strip())
+    if not cols:
+        raise click.BadParameter("needs at least one column name")
+    return cols
+
+
+@main.command("make-holdout")
+@click.option("--csv", "csv_path", required=True, type=click.Path(exists=True, path_type=Path))
+@click.option("--audio-dir", required=True, type=click.Path(exists=True, path_type=Path))
+@click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--exclude-manifest",
+    "exclude_manifests",
+    multiple=True,
+    required=True,
+    type=click.Path(exists=True, path_type=Path),
+    help="metadata.csv whose speakers must not appear (repeat for train and eval).",
+)
+@click.option("-n", "--n-utterances", default=100, show_default=True, type=int)
+@click.option("--dialect", default="Najdi", show_default=True)
+@click.option("--environments", default="Clean", show_default=True)
+@click.option("--genders", default="male,female", show_default=True)
+@click.option("--speaker-key", default="Speaker", show_default=True)
+@click.option("--seed", default=0, show_default=True, type=int)
+def make_holdout(
+    csv_path: Path,
+    audio_dir: Path,
+    out_dir: Path,
+    exclude_manifests: tuple[Path, ...],
+    n_utterances: int,
+    dialect: str,
+    environments: str,
+    genders: str,
+    speaker_key: str,
+    seed: int,
+) -> None:
+    """Build the speaker-disjoint benchmark set (target + same-speaker reference clip)."""
+    from arabic_tts.data.holdout import prepare_holdout, read_holdout
+
+    path = prepare_holdout(
+        csv_path,
+        source_audio_dir=audio_dir,
+        out_dir=out_dir,
+        exclude_manifests=list(exclude_manifests),
+        n_utterances=n_utterances,
+        dialect=dialect,
+        environments=tuple(e for e in environments.split(",") if e) or None,
+        genders=tuple(g for g in genders.split(",") if g) or None,
+        speaker_key_columns=_columns(speaker_key),
+        seed=seed,
+    )
+    items = read_holdout(path)
+    hours = sum(it.target_seconds for it in items) / 3600
+    click.echo(
+        f"Wrote {path}: {len(items)} utterances, {len({it.speaker for it in items})} speakers, "
+        f"{hours:.3f} h of targets"
+    )
+
+
+@main.command("benchmark")
+@click.option(
+    "--holdout", "holdout_csv", required=True, type=click.Path(exists=True, path_type=Path)
+)
+@click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--base-dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Base XTTS v2 assets (config.json, model.pth, vocab.json). Default: TTS_HOME.",
+)
+@click.option(
+    "--finetuned-checkpoint",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Trainer checkpoint, e.g. runs/<run>/best_model.pth. Omit to benchmark base only.",
+)
+@click.option("--skip-base", is_flag=True, default=False)
+@click.option("--limit", default=None, type=int, help="Only the first N hold-out items.")
+@click.option("--seed", default=0, show_default=True, type=int)
+@click.option("--temperature", default=0.7, show_default=True, type=float)
+@click.option("--warmup", default=2, show_default=True, type=int)
+@click.option("--whisper-model", default="openai/whisper-large-v3", show_default=True)
+@click.option("--speaker-model", default="microsoft/wavlm-base-plus-sv", show_default=True)
+def benchmark(
+    holdout_csv: Path,
+    out_dir: Path,
+    base_dir: Path | None,
+    finetuned_checkpoint: Path | None,
+    skip_base: bool,
+    limit: int | None,
+    seed: int,
+    temperature: float,
+    warmup: int,
+    whisper_model: str,
+    speaker_model: str,
+) -> None:
+    """Base vs fine-tuned XTTS v2: WER/CER (Whisper), speaker similarity, RTF."""
+    from arabic_tts.eval.benchmark import render_markdown, run_benchmark
+    from arabic_tts.eval.models import SpeakerEncoder, WhisperASR, XTTSSynthesizer
+
+    base_dir = base_dir or default_xtts_dir()
+    systems = {}
+    if not skip_base:
+        systems["base"] = lambda: XTTSSynthesizer(base_dir, temperature=temperature)
+    if finetuned_checkpoint is not None:
+        systems["finetuned"] = lambda: XTTSSynthesizer(
+            base_dir, checkpoint_path=finetuned_checkpoint, temperature=temperature
+        )
+    if not systems:
+        raise click.UsageError(
+            "Nothing to benchmark: pass --finetuned-checkpoint or drop --skip-base."
+        )
+
+    summary = run_benchmark(
+        holdout_csv,
+        out_dir,
+        systems=systems,
+        transcriber=lambda: WhisperASR(whisper_model),
+        embedder=lambda: SpeakerEncoder(speaker_model),
+        seed=seed,
+        limit=limit,
+        warmup=warmup,
+    )
+    summary["config"].update(
+        {
+            "base_dir": str(base_dir),
+            "finetuned_checkpoint": str(finetuned_checkpoint) if finetuned_checkpoint else None,
+            "temperature": temperature,
+            "whisper_model": whisper_model,
+            "speaker_model": speaker_model,
+        }
+    )
+    (out_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8"
+    )
+    click.echo(render_markdown(summary))
 
 
 @main.command("download-sada")
@@ -160,6 +308,13 @@ def download_xtts(dest: Path | None) -> None:
     "--dataset", "dataset_path", required=True, type=click.Path(exists=True, path_type=Path)
 )
 @click.option("--out", "output_path", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--eval-dataset",
+    "eval_dataset_path",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="Prepared split for evaluation (e.g. from valid.csv). Default: random 1% of --dataset.",
+)
 @click.option("--batch-size", default=2, show_default=True, type=int)
 @click.option("--grad-accum", default=32, show_default=True, type=int)
 @click.option("--epochs", default=10, show_default=True, type=int)
@@ -185,6 +340,7 @@ def download_xtts(dest: Path | None) -> None:
 def train(
     dataset_path: Path,
     output_path: Path,
+    eval_dataset_path: Path | None,
     batch_size: int,
     grad_accum: int,
     epochs: int,
@@ -207,6 +363,7 @@ def train(
         smoke=smoke,
         restore_path=restore,
         reference_wav=reference_wav,
+        meta_file_val=str(eval_dataset_path / "metadata.csv") if eval_dataset_path else None,
     )
     run(args)
 
