@@ -240,17 +240,17 @@ def synth(
     """One-shot CLI synthesis to a wav file."""
     import soundfile as sf
 
-    from arabic_tts.config import XTTS_SAMPLE_RATE
     from arabic_tts.data.text import normalize_arabic
-    from arabic_tts.inference.model import load_xtts, synthesize
+    from arabic_tts.inference import model as xtts
 
-    handle = load_xtts(model_dir)
+    handle = xtts.load_xtts(model_dir)
     if language == "ar":
         text = normalize_arabic(text)
-    wav = synthesize(handle, text, speaker_wav, language=language)
+    wav = xtts.synthesize(handle, text, speaker_wav, language=language)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    sf.write(str(out_path), wav, XTTS_SAMPLE_RATE)
-    click.echo(f"Wrote {out_path}")
+    # XTTS v2 outputs 24 kHz audio; take the rate from the loaded model.
+    sf.write(str(out_path), wav, handle.sample_rate)
+    click.echo(f"Wrote {out_path} ({handle.sample_rate} Hz)")
 
 
 if __name__ == "__main__":

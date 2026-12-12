@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from arabic_tts.config import XTTS_SAMPLE_RATE
+import numpy as np
+
 from arabic_tts.data.text import normalize_arabic
 from arabic_tts.inference.model import XTTSHandle, load_xtts, synthesize
+
+if TYPE_CHECKING:
+    import gradio as gr
 
 logger = logging.getLogger(__name__)
 
@@ -31,19 +37,45 @@ LANGUAGES = {
 }
 
 
-def build_app(handle: XTTSHandle):
+SynthFn = Callable[..., np.ndarray]
+
+
+def generate(
+    handle: XTTSHandle,
+    text: str,
+    speaker_wav: str,
+    language: str,
+    temperature: float,
+    normalize: bool,
+    *,
+    synth_fn: SynthFn = synthesize,
+) -> tuple[int, np.ndarray]:
+    """Gradio callback body. Returns `(sample_rate, audio)` for `gr.Audio`.
+
+    The rate is the model's output rate (24 kHz for XTTS v2), not the 22.05 kHz
+    training-input rate. Raises `ValueError` on bad input; the UI wraps it.
+    """
+    if not text or not text.strip():
+        raise ValueError("Please enter text to synthesize.")
+    if not speaker_wav:
+        raise ValueError("Please upload or record a reference voice clip (5–30s).")
+    lang_code = LANGUAGES.get(language, "ar")
+    if normalize and lang_code == "ar":
+        text = normalize_arabic(text)
+    audio = synth_fn(handle, text, speaker_wav, language=lang_code, temperature=temperature)
+    return (handle.sample_rate, audio)
+
+
+def build_app(handle: XTTSHandle) -> gr.Blocks:
     import gradio as gr
 
-    def tts(text: str, speaker_wav: str, language: str, temperature: float, normalize: bool):
-        if not text or not text.strip():
-            raise gr.Error("Please enter text to synthesize.")
-        if not speaker_wav:
-            raise gr.Error("Please upload or record a reference voice clip (5–30s).")
-        lang_code = LANGUAGES.get(language, "ar")
-        if normalize and lang_code == "ar":
-            text = normalize_arabic(text)
-        audio = synthesize(handle, text, speaker_wav, language=lang_code, temperature=temperature)
-        return (XTTS_SAMPLE_RATE, audio)
+    def tts(
+        text: str, speaker_wav: str, language: str, temperature: float, normalize: bool
+    ) -> tuple[int, np.ndarray]:
+        try:
+            return generate(handle, text, speaker_wav, language, temperature, normalize)
+        except ValueError as e:
+            raise gr.Error(str(e)) from e
 
     with gr.Blocks(title="Arabic XTTS") as demo:
         gr.Markdown(
