@@ -278,6 +278,7 @@ def prepare_split(
     min_utterances_per_speaker: int = 5,
     max_utterances_per_speaker: int | None = 200,
     max_hours: float | None = None,
+    speaker_key_columns: tuple[str, ...] = ("Speaker",),
     load_audio: LoadAudio | None = None,
     save_audio: SaveAudio | None = None,
 ) -> Path:
@@ -285,8 +286,16 @@ def prepare_split(
 
     Defaults reflect a sensible starting recipe: Najdi only, Clean recordings,
     named gender, single speaker, length-filtered, speaker-balanced.
+
+    `speaker_key_columns` sets what counts as one speaker (e.g.
+    `("ShowName", "Speaker")` if SADA labels are only unique per show). The
+    manifest's speaker field is that key, so hold-out exclusion can match it.
     """
     df = load_sada_csv(csv_path, dialect=dialect)
+    if tuple(speaker_key_columns) != ("Speaker",):
+        from arabic_tts.data.holdout import speaker_keys
+
+        df = df.assign(Speaker=speaker_keys(df, speaker_key_columns))
     df = filter_quality(
         df,
         environments=environments,

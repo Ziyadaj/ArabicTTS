@@ -11,10 +11,13 @@ def sada_najdi_formatter(root_path: str, meta_file_train: str, **_: Any) -> list
     """Coqui `formatter` callable for the prepared SADA Najdi corpus.
 
     Expects `root_path/meta_file_train` to be our pipe-delimited `metadata.csv`
-    with columns `wav|text|speaker`, and wavs living under `root_path/wavs/`.
+    with columns `wav|text|speaker`. Wav paths are resolved relative to the
+    manifest's own folder, so an absolute `meta_file_train` pointing into another
+    prepared split (e.g. the valid split used as eval set) also works.
     """
     root = Path(root_path)
     meta = root / meta_file_train
+    base = meta.parent
     items: list[dict[str, Any]] = []
     with meta.open(encoding="utf-8") as f:
         reader = csv.reader(f, delimiter="|")
@@ -25,9 +28,9 @@ def sada_najdi_formatter(root_path: str, meta_file_train: str, **_: Any) -> list
             items.append(
                 {
                     "text": text,
-                    "audio_file": str(root / wav_rel),
+                    "audio_file": str(base / wav_rel),
                     "speaker_name": speaker,
-                    "root_path": str(root),
+                    "root_path": str(base),
                     "language": "ar",
                 }
             )

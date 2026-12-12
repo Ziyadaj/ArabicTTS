@@ -162,12 +162,18 @@ def run(args: TrainArgs) -> Path:
             reference_wav = (dataset_path / ref_pointer.read_text().strip()).resolve()
             logger.info("Using auto-picked reference clip: %s", reference_wav)
 
+    # A separately prepared split (e.g. SADA valid.csv) can be the eval set;
+    # otherwise 1% of the training manifest is held out at random.
+    meta_file_val = args.meta_file_val or ""
+    if meta_file_val:
+        meta_file_val = str(Path(meta_file_val).resolve())
+        logger.info("Eval manifest: %s", meta_file_val)
     dataset_config = BaseDatasetConfig(
         formatter="sada_najdi",
         dataset_name="sada_najdi",
         path=str(dataset_path),
         meta_file_train=args.meta_file_train,
-        meta_file_val=args.meta_file_val or "",
+        meta_file_val=meta_file_val,
         language=args.language,
     )
 
