@@ -49,6 +49,8 @@ class TrainArgs:
     restore_path: Path | None = None
     smoke: bool = False
     reference_wav: Path | None = None
+    # Shared base XTTS v2 assets; None downloads a private copy into the run dir.
+    base_assets_dir: Path | None = None
     test_text: str = "مرحبا، كيف حالك اليوم؟"
 
 
@@ -138,7 +140,7 @@ def run(args: TrainArgs) -> Path:
     dataset_path = args.dataset_path.resolve()
     output_path = args.output_path.resolve()
     output_path.mkdir(parents=True, exist_ok=True)
-    checkpoints_dir = output_path / "xtts_base"
+    checkpoints_dir = args.base_assets_dir or (output_path / "xtts_base")
 
     # Smoke mode: tiny budget that still exercises the full pipeline.
     if args.smoke:

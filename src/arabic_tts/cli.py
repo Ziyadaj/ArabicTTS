@@ -315,6 +315,13 @@ def download_xtts(dest: Path | None) -> None:
     default=None,
     help="Prepared split for evaluation (e.g. from valid.csv). Default: random 1% of --dataset.",
 )
+@click.option(
+    "--base-dir",
+    "base_assets_dir",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Base XTTS v2 assets to fine-tune from (downloaded if missing). Default: TTS_HOME.",
+)
 @click.option("--batch-size", default=2, show_default=True, type=int)
 @click.option("--grad-accum", default=32, show_default=True, type=int)
 @click.option("--epochs", default=10, show_default=True, type=int)
@@ -341,6 +348,7 @@ def train(
     dataset_path: Path,
     output_path: Path,
     eval_dataset_path: Path | None,
+    base_assets_dir: Path | None,
     batch_size: int,
     grad_accum: int,
     epochs: int,
@@ -364,6 +372,7 @@ def train(
         restore_path=restore,
         reference_wav=reference_wav,
         meta_file_val=str(eval_dataset_path / "metadata.csv") if eval_dataset_path else None,
+        base_assets_dir=base_assets_dir or default_xtts_dir(),
     )
     run(args)
 
