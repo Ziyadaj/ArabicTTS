@@ -72,9 +72,15 @@ def main() -> None:
 )
 @click.option(
     "--speaker-key",
-    default="Speaker",
+    default="FileName,Speaker",
     show_default=True,
-    help="Comma-separated CSV columns that identify one speaker (e.g. ShowName,Speaker).",
+    help="Comma-separated CSV columns that identify one speaker (SADA IDs are per file).",
+)
+@click.option(
+    "--exclude-shows",
+    type=click.Path(exists=True, path_type=Path),
+    default=None,
+    help="File with one ShowName per line to leave out (reserved for the hold-out set).",
 )
 def prepare_sada(
     csv_path: Path,
@@ -87,8 +93,10 @@ def prepare_sada(
     max_utterances: int,
     max_hours: float | None,
     speaker_key: str,
+    exclude_shows: Path | None,
 ) -> None:
     """Segment SADA audio and emit LJSpeech-style metadata."""
+    from arabic_tts.data.holdout import read_show_list
     from arabic_tts.data.sada import prepare_split
 
     env_tuple = tuple(e for e in environments.split(",") if e) or None
@@ -106,8 +114,13 @@ def prepare_sada(
         max_utterances_per_speaker=cap,
         max_hours=max_hours,
         speaker_key_columns=_columns(speaker_key),
+        exclude_shows=read_show_list(exclude_shows) if exclude_shows else None,
     )
-    click.echo(f"Wrote {meta}")
+    rows = [r for r in meta.read_text(encoding="utf-8").splitlines() if r]
+    click.echo(
+        f"Wrote {meta}: {len(rows)} utterances, {len({r.rsplit('|', 1)[1] for r in rows})} "
+        "speaker labels"
+    )
     ref = out_dir / "reference.txt"
     if ref.is_file():
         click.echo(f"Reference clip: {out_dir / ref.read_text().strip()}")
@@ -120,28 +133,92 @@ def _columns(value: str) -> tuple[str, ...]:
     return cols
 
 
+@main.command("plan-holdout-shows")
+@click.option(
+    "--csv",
+    "csv_paths",
+    multiple=True,
+    required=True,
+    type=click.Path(exists=True, path_type=Path),
+    help="SADA CSVs to pool (train.csv must be one: its hours define the cost).",
+)
+@click.option("--out", "out_path", required=True, type=click.Path(path_type=Path))
+@click.option("--min-targets", default=100, show_default=True, type=int)
+@click.option("--min-shows", default=2, show_default=True, type=int)
+@click.option("--dialect", default="Najdi", show_default=True)
+@click.option("--environments", default="Clean", show_default=True)
+@click.option("--genders", default="male,female", show_default=True)
+def plan_holdout_shows_cmd(
+    csv_paths: tuple[Path, ...],
+    out_path: Path,
+    min_targets: int,
+    min_shows: int,
+    dialect: str,
+    environments: str,
+    genders: str,
+) -> None:
+    """Pick whole shows to reserve for the hold-out set (fewest training hours first)."""
+    from arabic_tts.data.holdout import load_pool, plan_holdout_shows
+
+    pool = load_pool(
+        list(csv_paths),
+        dialect=dialect,
+        environments=_split_list(environments),
+        genders=_split_list(genders),
+    )
+    shows, table = plan_holdout_shows(pool, min_targets=min_targets, min_shows=min_shows)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(shows) + "\n", encoding="utf-8")
+    table.to_csv(out_path.with_suffix(".table.csv"), index=False)
+    click.echo(table.to_string(index=False))
+    chosen = table[table["chosen"]]
+    click.echo(
+        f"Reserved {len(shows)} shows → {out_path}: {chosen['targets'].sum():.0f} targets, "
+        f"{chosen['train_hours'].sum():.2f} h of filtered train audio removed"
+    )
+
+
+def _split_list(value: str) -> tuple[str, ...] | None:
+    return tuple(v for v in value.split(",") if v) or None
+
+
 @main.command("make-holdout")
-@click.option("--csv", "csv_path", required=True, type=click.Path(exists=True, path_type=Path))
+@click.option(
+    "--csv",
+    "csv_paths",
+    multiple=True,
+    required=True,
+    type=click.Path(exists=True, path_type=Path),
+    help="SADA CSVs to draw from (repeatable); only rows of --shows are used.",
+)
 @click.option("--audio-dir", required=True, type=click.Path(exists=True, path_type=Path))
 @click.option("--out", "out_dir", required=True, type=click.Path(path_type=Path))
+@click.option(
+    "--shows",
+    "shows_file",
+    required=True,
+    type=click.Path(exists=True, path_type=Path),
+    help="Reserved shows (from plan-holdout-shows), excluded from train/eval prep.",
+)
 @click.option(
     "--exclude-manifest",
     "exclude_manifests",
     multiple=True,
     required=True,
     type=click.Path(exists=True, path_type=Path),
-    help="metadata.csv whose speakers must not appear (repeat for train and eval).",
+    help="metadata.csv of train and eval splits; their shows and speakers must not appear.",
 )
 @click.option("-n", "--n-utterances", default=100, show_default=True, type=int)
 @click.option("--dialect", default="Najdi", show_default=True)
 @click.option("--environments", default="Clean", show_default=True)
 @click.option("--genders", default="male,female", show_default=True)
-@click.option("--speaker-key", default="Speaker", show_default=True)
+@click.option("--speaker-key", default="FileName,Speaker", show_default=True)
 @click.option("--seed", default=0, show_default=True, type=int)
 def make_holdout(
-    csv_path: Path,
+    csv_paths: tuple[Path, ...],
     audio_dir: Path,
     out_dir: Path,
+    shows_file: Path,
     exclude_manifests: tuple[Path, ...],
     n_utterances: int,
     dialect: str,
@@ -150,26 +227,27 @@ def make_holdout(
     speaker_key: str,
     seed: int,
 ) -> None:
-    """Build the speaker-disjoint benchmark set (target + same-speaker reference clip)."""
-    from arabic_tts.data.holdout import prepare_holdout, read_holdout
+    """Build the show-disjoint benchmark set (target + same-speaker reference clip)."""
+    from arabic_tts.data.holdout import prepare_holdout, read_holdout, read_show_list
 
     path = prepare_holdout(
-        csv_path,
+        list(csv_paths),
         source_audio_dir=audio_dir,
         out_dir=out_dir,
+        shows=read_show_list(shows_file),
         exclude_manifests=list(exclude_manifests),
         n_utterances=n_utterances,
         dialect=dialect,
-        environments=tuple(e for e in environments.split(",") if e) or None,
-        genders=tuple(g for g in genders.split(",") if g) or None,
+        environments=_split_list(environments),
+        genders=_split_list(genders),
         speaker_key_columns=_columns(speaker_key),
         seed=seed,
     )
     items = read_holdout(path)
     hours = sum(it.target_seconds for it in items) / 3600
     click.echo(
-        f"Wrote {path}: {len(items)} utterances, {len({it.speaker for it in items})} speakers, "
-        f"{hours:.3f} h of targets"
+        f"Wrote {path}: {len(items)} utterances, {len({it.speaker for it in items})} "
+        f"speaker labels, {hours:.3f} h of targets"
     )
 
 

@@ -92,3 +92,34 @@ def test_pick_reference_clip_picks_longest_text():
 
 def test_pick_reference_clip_empty_returns_none():
     assert pick_reference_clip([]) is None
+
+
+def test_filter_quality_is_case_insensitive_like_real_sada():
+    # SADA's CSV writes "Male"/"Female"/"Unknown"; the CLI default is "male,female".
+    df = pd.DataFrame(
+        [
+            _row(SpeakerGender="Male"),
+            _row(SpeakerGender="Female"),
+            _row(SpeakerGender="Unknown"),
+            _row(SpeakerGender="Male", Environment="clean"),
+        ]
+    )
+    out = filter_quality(df, environments=("Clean",), genders=("male", "female"))
+    assert list(out["SpeakerGender"]) == ["Male", "Female", "Male"]
+
+
+def test_filter_quality_matches_bilingual_sada_labels_and_drops_pooled_speakers():
+    df = pd.DataFrame(
+        [
+            _row(Environment="Clean -- نظيف", SpeakerGender="Male", Speaker="Speaker1متحدث"),
+            _row(Environment="Music -- موسيقى", SpeakerGender="Male"),
+            _row(Environment="Clean -- نظيف", Speaker="Other Speakers متحدثين آخرين"),
+            _row(Environment="Clean -- نظيف", Speaker="More than 1 speaker اكثر من متحدث"),
+            _row(
+                Environment="Clean -- نظيف",
+                SpeakerDialect="More than 1 speaker اكثر من متحدث",
+            ),
+        ]
+    )
+    out = filter_quality(df)
+    assert list(out["Speaker"]) == ["Speaker1متحدث"]

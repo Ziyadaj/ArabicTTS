@@ -157,27 +157,44 @@ pointing at a clip the trainer will auto-use as the periodic test_sentences
 speaker reference. Run again on `valid.csv` for the eval split and pass it to
 `train --eval-dataset`.
 
-`--speaker-key ShowName,Speaker` changes what counts as one speaker (if SADA
-speaker labels are only unique within a show). Use the same key for every split
-and for the hold-out set.
+Filters match the English part of SADA's bilingual labels, case-insensitive
+(`Clean -- نظيف`, `Male`), and drop pooled speaker labels (`Other Speakers`,
+`More than 1 speaker`). SADA's `Speaker` IDs are only unique within one audio
+file, so the speaker key defaults to `FileName,Speaker` (`--speaker-key`).
 
-### 4b. Hold out a speaker-disjoint benchmark set
+### 4b. Reserve shows for a disjoint benchmark set
 
-Before training, set aside utterances from speakers that are in neither the
-training nor the eval manifest. Each target gets a *different* clip of the same
-speaker (that speaker's longest) as its voice reference:
+SADA has no global speaker IDs and its splits share shows (a host recurs across
+episodes), so "speakers not in training" is enforced at the **show** level.
+Pick the shows first, leave them out of every prepared split, then draw the
+hold-out set only from them:
 
 ```zsh
+# 1. Choose shows: fewest filtered training hours first, until they supply
+#    >= 100 targets (speakers with >= 2 clips), >= 2 shows and both genders.
+arabic-tts plan-holdout-shows \
+  --csv data/extracted/train.csv --csv data/extracted/valid.csv --csv data/extracted/test.csv \
+  --out data/holdout_shows.txt
+
+# 2. Prepare train and eval splits without them.
+arabic-tts prepare-sada --csv data/extracted/train.csv --audio-dir data/extracted \
+  --out data/sada_najdi_prepared --max-hours 30 --exclude-shows data/holdout_shows.txt
+arabic-tts prepare-sada --csv data/extracted/valid.csv --audio-dir data/extracted \
+  --out data/sada_najdi_valid --exclude-shows data/holdout_shows.txt
+
+# 3. Hold-out set: targets + a different clip of the same speaker as reference.
 arabic-tts make-holdout \
-  --csv       data/extracted/sada2022/test.csv \
-  --audio-dir data/extracted/sada2022 \
+  --csv data/extracted/train.csv --csv data/extracted/valid.csv --csv data/extracted/test.csv \
+  --audio-dir data/extracted --shows data/holdout_shows.txt \
   --exclude-manifest data/sada_najdi_prepared/metadata.csv \
   --exclude-manifest data/sada_najdi_valid/metadata.csv \
   --out data/sada_najdi_holdout -n 100
 ```
 
-Same quality/length filters as `prepare-sada`. Output: `wavs/` and
-`holdout.csv` (`id|text|speaker|target_wav|ref_wav|target_seconds|ref_seconds`).
+`make-holdout` refuses to run if a reserved show appears in a manifest's
+`shows.txt` or a speaker key is shared. Same quality/length filters as
+`prepare-sada`. Output: `wavs/` and `holdout.csv`
+(`id|text|speaker|target_wav|ref_wav|target_seconds|ref_seconds`).
 
 ### 5. Fine-tune
 
@@ -218,8 +235,9 @@ For each hold-out item and each system it synthesises the text with the
 speaker's reference clip (fixed per-utterance seed, temperature 0.7), then:
 
 - **WER / CER**: Whisper large-v3 (forced Arabic) transcript vs the reference
-  text, `normalize_arabic` on both sides. `*_nopunct` additionally strips
-  punctuation on both sides.
+  text, `normalize_arabic` on both sides. `*_sadanorm` additionally applies
+  SADA's own ProcessedText rules to both sides (alef forms → ا, punctuation
+  removed), since the reference text is already normalised that way.
 - **speaker_sim**: cosine between `microsoft/wavlm-base-plus-sv` x-vectors of
   the reference clip and the output (an encoder independent of XTTS).
 - **rtf**: (conditioning + decoding wall time) / output duration on the GPU,

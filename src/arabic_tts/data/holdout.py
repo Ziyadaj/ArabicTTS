@@ -1,9 +1,12 @@
-"""Speaker-disjoint hold-out (benchmark) set.
+"""Show-disjoint, speaker-disjoint hold-out (benchmark) set.
 
-The benchmark must use speakers the model never saw: not in the training
-manifest and not in the trainer's eval manifest. Each selected speaker also
-needs a *second* utterance to use as the voice reference, so the reference is
-never the target itself.
+The benchmark must use voices the model never heard. SADA has no global speaker
+IDs (`Speaker` is unique only within one audio file), so excluding file-level
+speaker labels is not enough: a show's host recurs across its episodes. We
+therefore reserve whole *shows*: they are excluded from the training and eval
+manifests (`prepare-sada --exclude-shows`) and the hold-out is drawn only from
+them. Each target is paired with a *different* clip of the same (file-level)
+speaker as the voice reference.
 
 Output (`holdout.csv`, pipe-delimited, with header):
 `id|text|speaker|target_wav|ref_wav|target_seconds|ref_seconds`, paths relative
@@ -14,6 +17,7 @@ from __future__ import annotations
 
 import csv
 import logging
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,12 +27,15 @@ import pandas as pd
 
 from arabic_tts.config import XTTS_SAMPLE_RATE
 from arabic_tts.data.sada import (
+    DEFAULT_SPEAKER_KEY,
+    SHOWS_FILENAME,
     LoadAudio,
     SaveAudio,
     build_manifest,
     filter_quality,
     filter_segments,
     load_sada_csv,
+    speaker_keys,
 )
 
 logger = logging.getLogger(__name__)
@@ -43,7 +50,6 @@ HOLDOUT_COLUMNS = (
     "target_seconds",
     "ref_seconds",
 )
-KEY_SEP = "::"
 
 
 @dataclass(frozen=True)
@@ -57,19 +63,6 @@ class HoldoutItem:
     ref_seconds: float
 
 
-def speaker_keys(df: pd.DataFrame, key_columns: Sequence[str] = ("Speaker",)) -> pd.Series:
-    """Speaker identity per row. Several columns are joined, e.g. `ShowName::Speaker`.
-
-    SADA speaker labels may only be unique within a show; pass more columns to
-    scope them. Must match the key used when the training manifest was written.
-    """
-    missing = [c for c in key_columns if c not in df.columns]
-    if missing:
-        raise ValueError(f"Speaker key columns not in CSV: {missing}")
-    keys = df[list(key_columns)].astype(str)
-    return keys.agg(KEY_SEP.join, axis=1) if len(key_columns) > 1 else keys.iloc[:, 0]
-
-
 def read_manifest_speakers(paths: Iterable[Path]) -> set[str]:
     """Speakers (3rd column) of one or more `wav|text|speaker` manifests."""
     speakers: set[str] = set()
@@ -79,6 +72,139 @@ def read_manifest_speakers(paths: Iterable[Path]) -> set[str]:
                 if len(row) >= 3:
                     speakers.add(row[2])
     return speakers
+
+
+def read_manifest_shows(paths: Iterable[Path]) -> set[str]:
+    """Shows used by prepared splits (`shows.txt` written next to each manifest)."""
+    shows: set[str] = set()
+    for path in paths:
+        f = Path(path).parent / SHOWS_FILENAME
+        if not f.is_file():
+            raise FileNotFoundError(
+                f"{f} missing: re-run prepare-sada so the split records its shows; "
+                "show-disjointness cannot be checked without it."
+            )
+        shows |= {line for line in f.read_text(encoding="utf-8").splitlines() if line}
+    return shows
+
+
+def read_show_list(path: Path) -> set[str]:
+    return {line for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def load_pool(
+    csv_paths: Sequence[Path],
+    *,
+    dialect: str = "Najdi",
+    environments: tuple[str, ...] | None = ("Clean",),
+    genders: tuple[str, ...] | None = ("male", "female"),
+    speaker_key_columns: Sequence[str] = DEFAULT_SPEAKER_KEY,
+) -> pd.DataFrame:
+    """Filtered rows of several SADA CSVs, with `_speaker_key` and `_split` columns.
+
+    Uses the same quality/length filters as `prepare_split`.
+    """
+    frames = []
+    for path in csv_paths:
+        df = load_sada_csv(path, dialect=dialect)
+        df = filter_quality(df, environments=environments, genders=genders)
+        df = filter_segments(df)
+        frames.append(df.assign(_split=Path(path).stem))
+    pool = pd.concat(frames, ignore_index=True)
+    return pool.assign(_speaker_key=speaker_keys(pool, speaker_key_columns))
+
+
+_SHOW_PREFIXES = ("مسلسل", "برنامج")
+_ALEF_RE = re.compile("[أإآٱ]")
+MIN_SHOW_KEY_CHARS = 4
+
+
+def _show_key(name: str) -> str:
+    """Name with series/programme prefixes, alef variants and spaces removed."""
+    words = [w for w in str(name).split() if w not in _SHOW_PREFIXES]
+    return _ALEF_RE.sub("ا", "".join(words))
+
+
+def show_groups(shows: Iterable[str]) -> dict[str, str]:
+    """Map each show to a group label; variants of one programme share a group.
+
+    SADA lists some programmes under several names (`شباب البومب` and
+    `مسلسل شباب البومب`, `شير شات` and `شير شاتشير شات`). Two shows are merged
+    when, after `_show_key`, one name contains the other. Deliberately
+    conservative: over-merging only costs a little training data, while a
+    missed variant would leak hold-out voices into training. The group label is
+    the alphabetically first member.
+    """
+    names = sorted(set(shows))
+    parent = {n: n for n in names}
+
+    def find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    keys = {n: _show_key(n) for n in names}
+    for i, a in enumerate(names):
+        for b in names[i + 1 :]:
+            ka, kb = keys[a], keys[b]
+            short, long_ = sorted((ka, kb), key=len)
+            if len(short) >= MIN_SHOW_KEY_CHARS and short in long_:
+                ra, rb = find(a), find(b)
+                parent[max(ra, rb)] = min(ra, rb)
+    return {n: find(n) for n in names}
+
+
+def plan_holdout_shows(
+    pool: pd.DataFrame, *, min_targets: int = 100, min_shows: int = 2
+) -> tuple[list[str], pd.DataFrame]:
+    """Choose the shows to reserve for the hold-out set.
+
+    Shows are first merged into programme groups (`show_groups`); a group is
+    reserved or kept whole. Rule: rank groups by the filtered training hours
+    they would remove (fewest first, ties by name), then add groups until they
+    supply >= `min_targets` targets, span >= `min_shows` groups and include both
+    genders. Returns every show of the chosen groups and the per-group table.
+    """
+    groups = show_groups(pool["ShowName"].astype(str))
+    dur = pool["SegmentEnd"].astype(float) - pool["SegmentStart"].astype(float)
+    pool = pool.assign(_dur=dur, _group=pool["ShowName"].astype(str).map(groups))
+    is_train = pool["_split"] == "train"
+    is_female = _label_lower(pool["SpeakerGender"]) == "female"
+    counts = pool.groupby(["_group", "_speaker_key"]).size()
+    table = pd.DataFrame(
+        {
+            "train_hours": pool[is_train].groupby("_group")["_dur"].sum() / 3600.0,
+            "rows": pool.groupby("_group").size(),
+            "targets": (counts[counts >= 2] - 1).groupby(level=0).sum(),
+            "female_rows": pool[is_female].groupby("_group").size(),
+            "shows": pool.groupby("_group")["ShowName"].agg(lambda x: " | ".join(sorted(set(x)))),
+        }
+    )
+    table[["train_hours", "rows", "targets", "female_rows"]] = table[
+        ["train_hours", "rows", "targets", "female_rows"]
+    ].fillna(0)
+    table = table[table["targets"] > 0].reset_index(names="group")
+    table = table.sort_values(["train_hours", "group"]).reset_index(drop=True)
+
+    chosen: list[str] = []
+    targets = female = male = 0.0
+    for _, row in table.iterrows():
+        chosen.append(row["group"])
+        targets += row["targets"]
+        female += row["female_rows"]
+        male += row["rows"] - row["female_rows"]
+        if targets >= min_targets and len(chosen) >= min_shows and female > 0 and male > 0:
+            break
+    else:
+        raise ValueError(f"All candidate shows together give only {targets:.0f} targets.")
+    table["chosen"] = table["group"].isin(chosen)
+    shows = sorted(n for n, g in groups.items() if g in chosen)
+    return shows, table
+
+
+def _label_lower(col: pd.Series) -> pd.Series:
+    return col.astype(str).str.split("--").str[0].str.strip().str.lower()
 
 
 def _durations(df: pd.DataFrame) -> pd.Series:
@@ -187,32 +313,42 @@ def read_holdout(path: Path) -> list[HoldoutItem]:
 
 
 def prepare_holdout(
-    csv_path: Path,
+    csv_paths: Sequence[Path],
     *,
     source_audio_dir: Path,
     out_dir: Path,
+    shows: set[str],
     exclude_manifests: Sequence[Path],
     n_utterances: int = 100,
     dialect: str = "Najdi",
     environments: tuple[str, ...] | None = ("Clean",),
     genders: tuple[str, ...] | None = ("male", "female"),
-    speaker_key_columns: Sequence[str] = ("Speaker",),
+    speaker_key_columns: Sequence[str] = DEFAULT_SPEAKER_KEY,
     seed: int = 0,
     sample_rate: int = XTTS_SAMPLE_RATE,
     load_audio: LoadAudio | None = None,
     save_audio: SaveAudio | None = None,
 ) -> Path:
-    """CSV → speaker-disjoint hold-out wavs + `holdout.csv`. Returns its path.
+    """SADA CSVs → hold-out wavs + `holdout.csv` from the reserved `shows`.
 
-    Applies the same quality and length filters as `prepare_split`, so the
-    hold-out audio looks like the training audio.
+    Refuses to run unless the reserved shows are absent from every excluded
+    manifest (train and eval) and no speaker key is shared with them.
+    Applies the same quality and length filters as `prepare_split`.
     """
+    used_shows = read_manifest_shows(exclude_manifests)
+    overlap = shows & used_shows
+    if overlap:
+        raise ValueError(f"Hold-out shows also appear in train/eval manifests: {sorted(overlap)}")
     exclude = read_manifest_speakers(exclude_manifests)
-    df = load_sada_csv(csv_path, dialect=dialect)
-    df = filter_quality(df, environments=environments, genders=genders)
-    df = filter_segments(df)
-    df = df.assign(_speaker_key=speaker_keys(df, speaker_key_columns))
 
+    df = load_pool(
+        csv_paths,
+        dialect=dialect,
+        environments=environments,
+        genders=genders,
+        speaker_key_columns=speaker_key_columns,
+    )
+    df = df[df["ShowName"].isin(shows)]
     picked = select_holdout(df, exclude_speakers=exclude, n_utterances=n_utterances, seed=seed)
 
     # Segment every row we need (targets + their references) exactly once.
@@ -249,6 +385,7 @@ def prepare_holdout(
         )
     if len(items) < n_utterances:
         raise RuntimeError(f"Only {len(items)} hold-out items written; source audio missing?")
+    (out_dir / SHOWS_FILENAME).write_text("\n".join(sorted(shows)) + "\n", encoding="utf-8")
     return write_holdout(items, out_dir)
 
 
