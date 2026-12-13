@@ -29,7 +29,8 @@ tts = [
     "TTS==0.22.0",
     "trainer==0.0.36",
     "gradio>=4.19,<5",
-    "transformers>=4.40,<4.50",
+    # TTS 0.22 imports transformers.LogitsWarper (removed in 4.48); 4.40+ for Whisper large-v3.
+    "transformers>=4.40,<4.42",
 ]
 dev = [
     "ruff==0.15.10",

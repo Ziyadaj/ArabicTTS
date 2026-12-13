@@ -134,6 +134,9 @@ class SpeakerEncoder:
 
         self.device = "cuda:0" if torch.cuda.is_available() else "cpu"
         self.extractor = AutoFeatureExtractor.from_pretrained(model_name)
+        # transformers warns that pos_conv weight_g/weight_v are "not used"; with
+        # torch's weight-norm parametrization they are still loaded (embeddings
+        # are identical across random seeds), so the warning is benign.
         self.model = WavLMForXVector.from_pretrained(model_name).to(self.device).eval()
 
     def embed(self, paths: list[Path]) -> np.ndarray:
