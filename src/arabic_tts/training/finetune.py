@@ -48,6 +48,8 @@ class TrainArgs:
     # Resume / smoke-test ergonomics.
     restore_path: Path | None = None
     smoke: bool = False
+    # Smoke mode trains on this many samples (and evaluates on a tenth of it).
+    smoke_samples: int = 200
     reference_wav: Path | None = None
     # Shared base XTTS v2 assets; None downloads a private copy into the run dir.
     base_assets_dir: Path | None = None
@@ -81,6 +83,16 @@ def ensure_base_assets(checkpoints_dir: Path) -> dict[str, Path]:
     _download_if_missing(XTTS_CKPT_URL, assets["xtts_ckpt"])
     _download_if_missing(XTTS_CONFIG_URL, assets["xtts_config"])
     return assets
+
+
+def smoke_subset(
+    train_samples: list[dict], eval_samples: list[dict], *, n_train: int = 200
+) -> tuple[list[dict], list[dict]]:
+    """Deterministic small slice for `--smoke`: first `n_train` train samples and
+    `max(1, n_train // 10)` eval samples, so a smoke run covers train, eval,
+    checkpointing and test-sentence synthesis in minutes rather than a full epoch.
+    """
+    return train_samples[:n_train], eval_samples[: max(1, n_train // 10)]
 
 
 def _log_gpu() -> None:
@@ -148,7 +160,7 @@ def run(args: TrainArgs) -> Path:
         args = replace(
             args,
             num_epochs=1,
-            save_step=50,
+            save_step=100,
             num_loader_workers=2,
             batch_size=1,
             grad_acumm_steps=1,
@@ -249,6 +261,12 @@ def run(args: TrainArgs) -> Path:
         eval_split_size=0.01,
         formatter=sada_najdi_formatter,
     )
+
+    if args.smoke:
+        train_samples, eval_samples = smoke_subset(
+            train_samples, eval_samples, n_train=args.smoke_samples
+        )
+        logger.info("SMOKE MODE: %d train / %d eval samples", len(train_samples), len(eval_samples))
 
     restore = _resolve_restore_path(args.restore_path, output_path)
     trainer = Trainer(
