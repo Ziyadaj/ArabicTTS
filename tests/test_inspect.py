@@ -62,3 +62,20 @@ def test_render_smoke(tmp_path):
     assert "Najdi" in out
     assert "Clean" in out
     assert "spk1" in out
+
+
+def test_summarize_counts_file_level_speakers(tmp_path):
+    from arabic_tts.data.inspect import summarize
+
+    csv = tmp_path / "t.csv"
+    pd.DataFrame(
+        [
+            _row(FileName="a.wav", Speaker="Speaker1"),
+            _row(FileName="a.wav", Speaker="Speaker1"),
+            _row(FileName="b.wav", Speaker="Speaker1"),
+            _row(FileName="b.wav", Speaker="Speaker2"),
+        ]
+    ).to_csv(csv, index=False)
+    r = summarize(csv)
+    assert r.speakers == 3
+    assert r.speaker_labels == 2

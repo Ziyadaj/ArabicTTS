@@ -23,7 +23,8 @@ class SplitReport:
     by_dialect: dict[str, float] = field(default_factory=dict)
     by_environment: dict[str, float] = field(default_factory=dict)
     by_gender: dict[str, float] = field(default_factory=dict)
-    speakers: int = 0
+    speakers: int = 0  # distinct (FileName, Speaker) pairs
+    speaker_labels: int = 0  # distinct raw `Speaker` labels
     speakers_top10: list[tuple[str, int]] = field(default_factory=list)
 
     def render(self) -> str:
@@ -31,7 +32,8 @@ class SplitReport:
             f"Split: {self.csv}",
             f"  segments: {self.total_segments:,}",
             f"  hours:    {self.total_hours:,.2f}",
-            f"  speakers: {self.speakers:,}",
+            f"  speakers (file-level FileName::Speaker): {self.speakers:,}",
+            f"  distinct Speaker labels: {self.speaker_labels:,}",
             "  by dialect (hours):",
         ]
         for k, v in sorted(self.by_dialect.items(), key=lambda kv: -kv[1]):
@@ -43,7 +45,7 @@ class SplitReport:
         for k, v in sorted(self.by_gender.items(), key=lambda kv: -kv[1]):
             lines.append(f"    {k:30s} {v:8.2f}")
         if self.speakers_top10:
-            lines.append("  top 10 speakers (utterance count):")
+            lines.append("  top 10 Speaker labels (utterance count, summed over files):")
             for spk, n in self.speakers_top10:
                 lines.append(f"    {spk:30s} {n:8d}")
         return "\n".join(lines)
@@ -73,7 +75,11 @@ def summarize(csv_path: Path, *, dialect: str | None = None) -> SplitReport:
     if "SpeakerGender" in df.columns:
         by_gender = df.groupby("SpeakerGender")["_hours"].sum().to_dict()
 
-    speakers = int(df["Speaker"].nunique()) if "Speaker" in df.columns else 0
+    # SADA speaker IDs are unique only within one audio file, so count
+    # (FileName, Speaker) pairs; raw labels like "Speaker1" repeat in every file.
+    key_cols = [c for c in ("FileName", "Speaker") if c in df.columns]
+    speakers = int(df[key_cols].drop_duplicates().shape[0]) if "Speaker" in df.columns else 0
+    speaker_labels = int(df["Speaker"].nunique()) if "Speaker" in df.columns else 0
     top10: list[tuple[str, int]] = []
     if "Speaker" in df.columns:
         counts = df["Speaker"].value_counts().head(10)
@@ -87,5 +93,6 @@ def summarize(csv_path: Path, *, dialect: str | None = None) -> SplitReport:
         by_environment={str(k): float(v) for k, v in by_environment.items()},
         by_gender={str(k): float(v) for k, v in by_gender.items()},
         speakers=speakers,
+        speaker_labels=speaker_labels,
         speakers_top10=top10,
     )

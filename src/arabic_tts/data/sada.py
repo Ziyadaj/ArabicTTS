@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import csv
 import logging
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -37,6 +37,7 @@ REQUIRED_COLUMNS = {
 MIN_SECONDS = 1.0
 MAX_SECONDS = 11.0  # XTTS chunks around this length
 MIN_CHARS = 3
+SHOWS_FILENAME = "shows.txt"
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,37 @@ def filter_segments(
     return out.reset_index(drop=True)
 
 
+# SADA's own speaker key: `Speaker` labels are only unique within one audio file.
+DEFAULT_SPEAKER_KEY: tuple[str, ...] = ("FileName", "Speaker")
+KEY_SEP = "::"
+# Speaker labels that pool several people rather than naming one voice.
+MULTI_SPEAKER_LABELS = ("other speakers", "more than 1 speaker")
+
+
+def _label(col: pd.Series) -> pd.Series:
+    """English part of a SADA label, lower-cased: `Clean -- نظيف` → `clean`."""
+    return col.astype(str).str.split("--").str[0].str.strip().str.lower()
+
+
+def _isin_label(col: pd.Series, values: tuple[str, ...]) -> pd.Series:
+    """Case-insensitive match on the English label (SADA writes `Male`, `Clean -- نظيف`)."""
+    wanted = {v.strip().lower() for v in values}
+    return _label(col).isin(wanted)
+
+
+def speaker_keys(df: pd.DataFrame, key_columns: Sequence[str] = DEFAULT_SPEAKER_KEY) -> pd.Series:
+    """Speaker identity per row; several columns are joined with `::`.
+
+    SADA's README: `Speaker` is "unique speaker ID within each audio file, however
+    not across files", so the default key is `FileName::Speaker`.
+    """
+    missing = [c for c in key_columns if c not in df.columns]
+    if missing:
+        raise ValueError(f"Speaker key columns not in CSV: {missing}")
+    keys = df[list(key_columns)].astype(str)
+    return keys.agg(KEY_SEP.join, axis=1) if len(key_columns) > 1 else keys.iloc[:, 0]
+
+
 def filter_quality(
     df: pd.DataFrame,
     *,
@@ -102,14 +134,19 @@ def filter_quality(
 
     `environments=None` keeps all; `genders=None` keeps all. Defaults match a
     reasonable starting recipe: Clean recordings, named gender, single speaker.
+    Matching uses the English part of SADA's bilingual labels, case-insensitive.
+    `exclude_multispeaker` drops rows whose dialect or speaker label pools
+    several people (`More than 1 speaker`, `Other Speakers`).
     """
     out = df
     if environments and "Environment" in out.columns:
-        out = out[out["Environment"].isin(environments)]
+        out = out[_isin_label(out["Environment"], environments)]
     if genders and "SpeakerGender" in out.columns:
-        out = out[out["SpeakerGender"].isin(genders)]
-    if exclude_multispeaker and "SpeakerDialect" in out.columns:
-        out = out[out["SpeakerDialect"] != "More than 1 speaker"]
+        out = out[_isin_label(out["SpeakerGender"], genders)]
+    if exclude_multispeaker:
+        for col in ("SpeakerDialect", "Speaker"):
+            if col in out.columns:
+                out = out[~_label(out[col]).str.startswith(MULTI_SPEAKER_LABELS)]
     out = out.reset_index(drop=True)
     logger.info("Quality filter kept %d / %d rows", len(out), len(df))
     return out
@@ -278,6 +315,8 @@ def prepare_split(
     min_utterances_per_speaker: int = 5,
     max_utterances_per_speaker: int | None = 200,
     max_hours: float | None = None,
+    speaker_key_columns: tuple[str, ...] = DEFAULT_SPEAKER_KEY,
+    exclude_shows: frozenset[str] | set[str] | None = None,
     load_audio: LoadAudio | None = None,
     save_audio: SaveAudio | None = None,
 ) -> Path:
@@ -285,14 +324,24 @@ def prepare_split(
 
     Defaults reflect a sensible starting recipe: Najdi only, Clean recordings,
     named gender, single speaker, length-filtered, speaker-balanced.
+
+    `speaker_key_columns` sets what counts as one speaker (default
+    `FileName::Speaker`, SADA's per-file speaker IDs). The manifest's speaker
+    field is that key. `exclude_shows` drops whole shows (reserved for the
+    hold-out set); the shows kept are listed in `shows.txt` next to the manifest.
     """
     df = load_sada_csv(csv_path, dialect=dialect)
+    if exclude_shows:
+        before = len(df)
+        df = df[~df["ShowName"].isin(exclude_shows)].reset_index(drop=True)
+        logger.info("Excluded %d rows from %d reserved shows", before - len(df), len(exclude_shows))
     df = filter_quality(
         df,
         environments=environments,
         genders=genders,
         exclude_multispeaker=exclude_multispeaker,
     )
+    df = df.assign(Speaker=speaker_keys(df, speaker_key_columns))
     df = filter_segments(df)
     df = balance_speakers(
         df,
@@ -310,6 +359,9 @@ def prepare_split(
         save_audio=save_audio,
     )
     meta = write_metadata(rows, out_dir)
+    if "ShowName" in df.columns:
+        shows = sorted(set(df["ShowName"].astype(str)))
+        (out_dir / SHOWS_FILENAME).write_text("\n".join(shows) + "\n", encoding="utf-8")
     ref = pick_reference_clip(rows)
     if ref is not None:
         (out_dir / "reference.txt").write_text(ref.wav_relpath, encoding="utf-8")

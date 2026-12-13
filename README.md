@@ -24,6 +24,11 @@ src/arabic_tts/
     gradio_app.py     # Gradio voice-cloning UI
   training/
     finetune.py       # XTTS v2 GPT fine-tune recipe
+  data/holdout.py     # speaker-disjoint benchmark set
+  eval/
+    metrics.py        # WER/CER, cosine, bootstrap CIs (pure Python)
+    models.py         # XTTS / Whisper large-v3 / WavLM speaker encoder wrappers
+    benchmark.py      # base vs fine-tuned benchmark loop + report
 scripts/              # convenience runners
 tests/                # unit tests (no GPU required)
 notebooks/            # historical notebook
@@ -87,7 +92,8 @@ arabic-tts download-xtts
 ```
 
 Drops the five files (`model.pth`, `config.json`, `dvae.pth`, `mel_stats.pth`,
-`vocab.json`) into `~/.local/share/tts/tts_models--multilingual--multi-dataset--xtts_v2/`.
+`vocab.json`) into `$TTS_HOME/tts/tts_models--multilingual--multi-dataset--xtts_v2/`
+(falling back to `$XDG_DATA_HOME/tts/...`, then `~/.local/share/tts/...`, as Coqui does).
 `arabic-tts train` will also download these on demand into the run directory.
 
 ### 2. Pull SADA 2022 from Kaggle
@@ -148,7 +154,47 @@ Useful knobs:
 
 Output: `wavs/*.wav`, `metadata.csv` (`wav|text|speaker`), and `reference.txt`
 pointing at a clip the trainer will auto-use as the periodic test_sentences
-speaker reference. Run again on `valid.csv` for the eval split.
+speaker reference. Run again on `valid.csv` for the eval split and pass it to
+`train --eval-dataset`.
+
+Filters match the English part of SADA's bilingual labels, case-insensitive
+(`Clean -- نظيف`, `Male`), and drop pooled speaker labels (`Other Speakers`,
+`More than 1 speaker`). SADA's `Speaker` IDs are only unique within one audio
+file, so the speaker key defaults to `FileName,Speaker` (`--speaker-key`).
+
+### 4b. Reserve shows for a disjoint benchmark set
+
+SADA has no global speaker IDs and its splits share shows (a host recurs across
+episodes), so "speakers not in training" is enforced at the **show** level.
+Pick the shows first, leave them out of every prepared split, then draw the
+hold-out set only from them:
+
+```zsh
+# 1. Choose shows: fewest filtered training hours first, until they supply
+#    >= 100 targets (speakers with >= 2 clips), >= 2 shows and both genders.
+arabic-tts plan-holdout-shows \
+  --csv data/extracted/train.csv --csv data/extracted/valid.csv --csv data/extracted/test.csv \
+  --out data/holdout_shows.txt
+
+# 2. Prepare train and eval splits without them.
+arabic-tts prepare-sada --csv data/extracted/train.csv --audio-dir data/extracted \
+  --out data/sada_najdi_prepared --max-hours 30 --exclude-shows data/holdout_shows.txt
+arabic-tts prepare-sada --csv data/extracted/valid.csv --audio-dir data/extracted \
+  --out data/sada_najdi_valid --exclude-shows data/holdout_shows.txt
+
+# 3. Hold-out set: targets + a different clip of the same speaker as reference.
+arabic-tts make-holdout \
+  --csv data/extracted/train.csv --csv data/extracted/valid.csv --csv data/extracted/test.csv \
+  --audio-dir data/extracted --shows data/holdout_shows.txt \
+  --exclude-manifest data/sada_najdi_prepared/metadata.csv \
+  --exclude-manifest data/sada_najdi_valid/metadata.csv \
+  --out data/sada_najdi_holdout -n 100
+```
+
+`make-holdout` refuses to run if a reserved show appears in a manifest's
+`shows.txt` or a speaker key is shared. Same quality/length filters as
+`prepare-sada`. Output: `wavs/` and `holdout.csv`
+(`id|text|speaker|target_wav|ref_wav|target_seconds|ref_seconds`).
 
 ### 5. Fine-tune
 
@@ -176,6 +222,35 @@ Watch training:
 tensorboard --logdir runs/
 ```
 
+### 5b. Benchmark base vs fine-tuned
+
+```zsh
+arabic-tts benchmark \
+  --holdout data/sada_najdi_holdout/holdout.csv \
+  --finetuned-checkpoint runs/xtts_najdi_01/<run>/best_model.pth \
+  --out runs/bench_01
+```
+
+For each hold-out item and each system it synthesises the text with the
+speaker's reference clip (fixed per-utterance seed, temperature 0.7), then:
+
+- **WER / CER**: Whisper large-v3 (forced Arabic) transcript vs the reference
+  text, `normalize_arabic` on both sides. `*_sadanorm` additionally applies
+  SADA's own ProcessedText rules to both sides (alef forms → ا, punctuation
+  removed), since the reference text is already normalised that way.
+- **speaker_sim**: cosine between `microsoft/wavlm-base-plus-sv` x-vectors of
+  the reference clip and the output (an encoder independent of XTTS).
+- **rtf**: (conditioning + decoding wall time) / output duration on the GPU,
+  after warm-up, with CUDA syncs; `rtf_decode` excludes conditioning.
+
+The original recordings are scored too (`ground_truth`): the ASR ceiling for
+WER and natural same-speaker similarity. Means come with 95% percentile
+bootstrap CIs, plus paired fine-tuned − base differences. Writes
+`per_utterance.csv`, `summary.json`, `summary.md` and all wavs under `--out`.
+
+The fine-tuned model loads the trainer checkpoint into the base config and
+tokenizer (`--base-dir`, default `$TTS_HOME/...`).
+
 ### 6. Serve the Gradio UI
 
 ```zsh
@@ -194,6 +269,9 @@ arabic-tts synth \
   --speaker-wav samples/reference.wav \
   --out out.wav
 ```
+
+Output wavs are written at the model's output rate (24 kHz for XTTS v2; the
+22.05 kHz rate is only the training-input rate).
 
 ## Development
 

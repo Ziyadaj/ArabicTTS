@@ -29,3 +29,11 @@ def test_formatter_ignores_unknown_kwargs(tmp_path: Path):
         str(tmp_path), "metadata.csv", eval_split=True, ignored_speakers=None
     )
     assert len(items) == 1
+
+
+def test_formatter_resolves_wavs_next_to_absolute_manifest(tmp_path: Path):
+    other = tmp_path / "valid"
+    other.mkdir()
+    (other / "metadata.csv").write_text("wavs/v.wav|نص|spk\n", encoding="utf-8")
+    items = sada_najdi_formatter(str(tmp_path / "train"), str(other / "metadata.csv"))
+    assert items[0]["audio_file"] == str(other / "wavs/v.wav")
