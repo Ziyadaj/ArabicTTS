@@ -44,9 +44,20 @@ def main() -> None:
     ap.add_argument("run_dir", type=Path)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--smooth", type=int, default=50, help="Moving-average window (points).")
+    ap.add_argument(
+        "--grad-accum",
+        type=int,
+        default=32,
+        help="Gradient accumulation of the run. trainer 0.0.36 logs the *train* total "
+        "`loss` divided by it (trainer.py: loss / grad_accum_steps); eval and the "
+        "mel/text components are unscaled. The plot multiplies it back.",
+    )
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     scalars = load_scalars(args.run_dir)
+    for tag in ("TrainIterStats/loss", "TrainEpochStats/avg_loss"):
+        if tag in scalars:
+            scalars[f"{tag}_rescaled"] = [(s, v * args.grad_accum) for s, v in scalars[tag]]
 
     with (args.out / "scalars.csv").open("w", newline="") as f:
         w = csv.writer(f)
@@ -56,7 +67,8 @@ def main() -> None:
 
     fig, axes = plt.subplots(1, len(TRAIN), figsize=(5 * len(TRAIN), 4))
     for ax, name in zip(axes, TRAIN, strict=True):
-        tr = scalars.get(f"TrainIterStats/{name}", [])
+        rescale = name == "loss"
+        tr = scalars.get(f"TrainIterStats/{name}{'_rescaled' if rescale else ''}", [])
         if tr:
             steps, vals = zip(*tr, strict=True)
             ax.plot(steps, vals, alpha=0.25, lw=0.7, label="train (per log step)")
@@ -65,7 +77,7 @@ def main() -> None:
         if ev:
             steps, vals = zip(*ev, strict=True)
             ax.plot(steps, vals, "o-", lw=1.5, label="eval (per epoch)")
-        ax.set_title(name)
+        ax.set_title(f"{name} (train x{args.grad_accum}, see note)" if rescale else name)
         ax.set_xlabel("global step")
         ax.grid(alpha=0.3)
         ax.legend(fontsize=8)
@@ -73,7 +85,10 @@ def main() -> None:
     fig.savefig(args.out / "loss_curves.png", dpi=130)
     print(f"Wrote {args.out / 'loss_curves.png'} and scalars.csv ({len(scalars)} tags)")
     for name in TRAIN:
-        for tag in (f"TrainIterStats/{name}", f"EvalStats/avg_{name}"):
+        tags = [f"TrainIterStats/{name}", f"EvalStats/avg_{name}"]
+        if name == "loss":
+            tags.insert(1, "TrainIterStats/loss_rescaled")
+        for tag in tags:
             if scalars.get(tag):
                 step, val = scalars[tag][-1]
                 print(f"last {tag}: {val:.4f} @ step {step}")
