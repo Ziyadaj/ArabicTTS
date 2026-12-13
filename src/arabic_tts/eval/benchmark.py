@@ -30,9 +30,9 @@ from arabic_tts.eval.metrics import MeanCI, bootstrap_ci, cosine_similarity, sco
 logger = logging.getLogger(__name__)
 
 GROUND_TRUTH = "ground_truth"
-TEXT_METRICS = ("wer", "cer", "wer_nopunct", "cer_nopunct")
+TEXT_METRICS = ("wer", "cer", "wer_sadanorm", "cer_sadanorm")
 METRICS = (*TEXT_METRICS, "speaker_sim", "rtf", "rtf_decode")
-LOWER_IS_BETTER = {"wer", "cer", "wer_nopunct", "cer_nopunct", "rtf", "rtf_decode"}
+LOWER_IS_BETTER = {"wer", "cer", "wer_sadanorm", "cer_sadanorm", "rtf", "rtf_decode"}
 
 
 @dataclass(frozen=True)
@@ -71,8 +71,8 @@ class UtteranceResult:
     hypothesis: str = ""
     wer: float = float("nan")
     cer: float = float("nan")
-    wer_nopunct: float = float("nan")
-    cer_nopunct: float = float("nan")
+    wer_sadanorm: float = float("nan")
+    cer_sadanorm: float = float("nan")
     speaker_sim: float = float("nan")
     audio_seconds: float = float("nan")
     conditioning_seconds: float = float("nan")
@@ -146,7 +146,7 @@ def score_asr(results: list[UtteranceResult], transcriber: Transcriber) -> None:
     for r, hyp in zip(results, hyps, strict=True):
         r.hypothesis = hyp
         s = score_text(r.text, hyp)
-        r.wer, r.cer, r.wer_nopunct, r.cer_nopunct = s.wer, s.cer, s.wer_nopunct, s.cer_nopunct
+        r.wer, r.cer, r.wer_sadanorm, r.cer_sadanorm = s.wer, s.cer, s.wer_sadanorm, s.cer_sadanorm
 
 
 def score_speaker(

@@ -38,10 +38,19 @@ def strip_punctuation(text: str) -> str:
     return _WS_RE.sub(" ", "".join(kept)).strip()
 
 
-def normalize_for_scoring(text: str, *, drop_punctuation: bool = False) -> str:
-    """The repo's `normalize_arabic`, optionally followed by punctuation removal."""
+_ALEF_RE = re.compile("[أإآٱ]")
+
+
+def normalize_for_scoring(text: str, *, sada: bool = False) -> str:
+    """The repo's `normalize_arabic`; with `sada=True` also SADA's own ProcessedText
+    rules: alef forms (أ إ آ ٱ) unified to ا and punctuation removed. Checked on
+    test.csv: ProcessedText has no أ/إ/آ and no punctuation, but keeps ى/ي and ة/ه
+    distinct, so nothing else is unified.
+    """
     text = normalize_arabic(text or "")
-    return strip_punctuation(text) if drop_punctuation else text
+    if sada:
+        text = strip_punctuation(_ALEF_RE.sub("ا", text))
+    return text
 
 
 def wer(ref: str, hyp: str) -> float:
@@ -63,22 +72,22 @@ def cer(ref: str, hyp: str) -> float:
 class TextScores:
     wer: float
     cer: float
-    wer_nopunct: float
-    cer_nopunct: float
+    wer_sadanorm: float
+    cer_sadanorm: float
 
 
 def score_text(ref: str, hyp: str) -> TextScores:
     """Score an ASR hypothesis against reference text.
 
-    `wer`/`cer`: `normalize_arabic` on both sides (as specified).
-    `*_nopunct`: additionally strip punctuation on both sides, so Whisper's
-    punctuation habits are not counted as word errors.
+    `wer`/`cer`: `normalize_arabic` on both sides (as specified; headline).
+    `*_sadanorm`: additionally SADA's ProcessedText rules on both sides (alef
+    unification, no punctuation), so Whisper's hamza and punctuation habits are
+    not counted as errors against SADA's already-normalised reference text.
     """
     r, h = normalize_for_scoring(ref), normalize_for_scoring(hyp)
-    rp = normalize_for_scoring(ref, drop_punctuation=True)
-    hp = normalize_for_scoring(hyp, drop_punctuation=True)
+    rs, hs = normalize_for_scoring(ref, sada=True), normalize_for_scoring(hyp, sada=True)
     return TextScores(
-        wer=wer(r, h), cer=cer(r, h), wer_nopunct=wer(rp, hp), cer_nopunct=cer(rp, hp)
+        wer=wer(r, h), cer=cer(r, h), wer_sadanorm=wer(rs, hs), cer_sadanorm=cer(rs, hs)
     )
 
 

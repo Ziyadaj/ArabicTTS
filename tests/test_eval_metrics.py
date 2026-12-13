@@ -36,7 +36,11 @@ def test_cer_includes_spaces():
 def test_normalize_for_scoring_uses_repo_normalizer():
     # Tashkeel stripped and Arabic comma mapped to ASCII, as normalize_arabic does.
     assert normalize_for_scoring("كِتَابٌ، جديد") == "كتاب, جديد"
-    assert normalize_for_scoring("كِتَابٌ، جديد", drop_punctuation=True) == "كتاب جديد"
+    assert normalize_for_scoring("كِتَابٌ، جديد", sada=True) == "كتاب جديد"
+
+
+def test_sada_normalisation_unifies_alef_only():
+    assert normalize_for_scoring("أنا إلى آخر مكتبة", sada=True) == "انا الى اخر مكتبة"
 
 
 def test_strip_punctuation_handles_arabic_and_ascii():
@@ -48,11 +52,12 @@ def test_score_text_identical_after_normalisation():
     assert s.wer == 0 and s.cer == 0
 
 
-def test_score_text_punctuation_variant_is_separate():
-    s = score_text("مرحبا بكم", "مرحبا، بكم.")
-    assert s.wer == 1.0  # "مرحبا," and "بكم." both differ as tokens
-    assert s.wer_nopunct == 0.0
-    assert s.cer_nopunct == 0.0
+def test_score_text_sada_variant_is_separate():
+    # SADA reference text: no hamza on alef, no punctuation. Whisper adds both.
+    s = score_text("انا بخير شكرا", "أنا بخير، شكراً.")
+    assert s.wer == 1.0  # "أنا", "بخير," and "شكرا." all differ as tokens
+    assert s.wer_sadanorm == 0.0
+    assert s.cer_sadanorm == 0.0
 
 
 def test_cosine_similarity():

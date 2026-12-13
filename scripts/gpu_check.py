@@ -60,7 +60,7 @@ def main() -> None:
         "hypothesis": hyp,
         "wer": s.wer,
         "cer": s.cer,
-        "wer_nopunct": s.wer_nopunct,
+        "wer_sadanorm": s.wer_sadanorm,
         "peak_gpu_gb": torch.cuda.max_memory_allocated() / 1024**3,
     }
     asr.close()
